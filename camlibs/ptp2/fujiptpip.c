@@ -149,7 +149,7 @@ ptp_fujiptpip_sendreq (PTPParams* params, PTPContainer* req, int dataphase)
 	}
 	if (ret != len) {
 		GP_LOG_E ("ptp_fujiptpip_sendreq() len =%d but ret=%d", len, ret);
-		return PTP_RC_OK;
+		return PTP_RC_GeneralError;
 	}
 	return PTP_RC_OK;
 }
@@ -212,6 +212,12 @@ ptp_fujiptpip_generic_read (PTPParams *params, int fd, PTPIPHeader *hdr, unsigne
 		return PTP_RC_GeneralError;
 	}
 	return PTP_RC_OK;
+}
+
+/* Whether the packet read by ptp_fujiptpip_generic_read() without a type carries at least size bytes of data */
+static int
+ptp_fujiptpip_has_data (PTPIPHeader *hdr, unsigned int size) {
+	return dtoh32 (hdr->length) - sizeof (uint32_t) >= size;
 }
 
 static uint16_t
@@ -544,6 +550,12 @@ ptp_fujiptpip_getresp (PTPParams* params, PTPContainer* resp)
 	if (ret != PTP_RC_OK)
 		return GP_ERROR;
 
+	/* the packet type, response code and transaction id */
+	if (!ptp_fujiptpip_has_data (&hdr, fujiptpip_resp_param1)) {
+		GP_LOG_E ("response packet too short");
+		free (data);
+		return PTP_RC_GeneralError;
+	}
 	switch (dtoh16a(data)) {
 	case 3:
 		GP_LOG_D("PTPIP_CMD_RESPONSE");
@@ -645,7 +657,7 @@ ptp_fujiptpip_init_command_ack (PTPParams* params)
 	PTPIPHeader	hdr;
 	unsigned char	*data = NULL;
 	uint16_t 	ret;
-	unsigned int	i;
+	unsigned int	i, len, namelen;
 	unsigned short	*name;
 
 	ret = ptp_fujiptpip_generic_read (params, params->cmdfd, &hdr, &data, 1);
@@ -658,13 +670,25 @@ ptp_fujiptpip_init_command_ack (PTPParams* params)
 			return PTP_RC_AccessDenied;
 		return PTP_RC_GeneralError;
 	}
+	/* the size of the data read, see ptp_fujiptpip_generic_read() */
+	len = dtoh32(hdr.length) - sizeof(PTPIPHeader);
+	if (len < ptpip_cmdack_name) {
+		GP_LOG_E ("init command ack too short (%u bytes)", len);
+		free (data);
+		return PTP_RC_GeneralError;
+	}
 	params->eventpipeid = dtoh32a(&data[ptpip_cmdack_idx]);
 	memcpy (params->cameraguid, &data[ptpip_cmdack_guid], 16);
+	/* the UCS-2 name, which might lack its terminator */
 	name = (unsigned short*)&data[ptpip_cmdack_name];
-	for (i=0;name[i] && (i + ptpip_cmdack_name <= dtoh32(hdr.length));i++) /* EMPTY */
+	namelen = (len - ptpip_cmdack_name) / sizeof(unsigned short);
+	for (i=0;(i < namelen) && name[i];i++) /* EMPTY */;
 	params->cameraname = calloc((i+1),sizeof(uint16_t));
-	for (i=0;name[i] && (i + ptpip_cmdack_name <= dtoh32(hdr.length));i++)
-	for (i=0;name[i];i++)
+	if (!params->cameraname) {
+		free (data);
+		return PTP_RC_GeneralError;
+	}
+	for (i=0;(i < namelen) && name[i];i++)
 		params->cameraname[i] = name[i];
 	free (data);
 	return PTP_RC_OK;
@@ -819,6 +843,11 @@ ptp_fujiptpip_event (PTPParams* params, PTPContainer* event, int wait)
 		break;
 	}
 
+	if (!ptp_fujiptpip_has_data (&hdr, ptpip_event_param1)) {
+		GP_LOG_E ("event packet too short");
+		free (data);
+		return PTP_RC_GeneralError;
+	}
 	event->Code		= dtoh16a(&data[ptpip_event_code]);
 	event->Transaction_ID	= dtoh32a(&data[ptpip_event_transid]);
 	n = (dtoh32(hdr.length) - sizeof(uint32_t) - ptpip_event_param1)/sizeof(uint32_t);
@@ -1015,7 +1044,7 @@ ptp_fujiptpip_connect (PTPParams* params, const char *address) {
 			PTPSOCK_CLOSE (params->jpgfd);
 			return translate_ptp_result (ret);
 		}
-	} while(connect_tries < 2);
+	} while ((ret != PTP_RC_OK) && (connect_tries < 2)); /* retry only after the camera denied access */
 	GP_LOG_D ("fujiptpip connected!");
 	return GP_OK;
 }

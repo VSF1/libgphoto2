@@ -105,14 +105,19 @@ static int gp_filesystem_get_file_impl (CameraFilesystem *, const char *,
 static time_t
 get_time_from_exif_tag(ExifEntry *e) {
 	struct tm ts;
+	char buf[20];
 
-	e->data[4] = e->data[ 7] = e->data[10] = e->data[13] = e->data[16] = 0;
-	ts.tm_year = atoi ((char*)e->data) - 1900;
-	ts.tm_mon  = atoi ((char*)(e->data + 5)) - 1;
-	ts.tm_mday = atoi ((char*)(e->data + 8));
-	ts.tm_hour = atoi ((char*)(e->data + 11));
-	ts.tm_min  = atoi ((char*)(e->data + 14));
-	ts.tm_sec  = atoi ((char*)(e->data + 17));
+	/* "YYYY:MM:DD HH:MM:SS", the entry might be shorter in broken files */
+	if (!e->data || (e->size < sizeof (buf) - 1))
+		return 0;
+	memcpy (buf, e->data, sizeof (buf) - 1);
+	buf[4] = buf[ 7] = buf[10] = buf[13] = buf[16] = buf[19] = 0;
+	ts.tm_year = atoi (buf) - 1900;
+	ts.tm_mon  = atoi (buf + 5) - 1;
+	ts.tm_mday = atoi (buf + 8);
+	ts.tm_hour = atoi (buf + 11);
+	ts.tm_min  = atoi (buf + 14);
+	ts.tm_sec  = atoi (buf + 17);
 
 	/* Let mktime() figure out whether DST was in effect at the time */
 	ts.tm_isdst = -1;
@@ -349,11 +354,14 @@ delete_folder (CameraFilesystem *fs, CameraFilesystemFolder **folder)
 	return (GP_OK);
 }
 
+/* Returns NULL if the folder does not exist. If err is given and listing one of
+ * the parent folders failed (e.g. camera disconnected), that error is stored
+ * there, so callers can report it instead of "directory not found". */
 static CameraFilesystemFolder*
 lookup_folder (
 	CameraFilesystem *fs,
 	CameraFilesystemFolder *folder, const char *foldername,
-	GPContext *context
+	int *err, GPContext *context
 ) {
 	CameraFilesystemFolder	*f;
 	const char	*curpt = foldername;
@@ -374,22 +382,30 @@ lookup_folder (
 		if (folder->folders_dirty) {
 			CameraList	*list;
 			char		*copy = strdup (foldername);
+			size_t		len = curpt - foldername;
 			int		ret;
 			/*
 			 * The parent folder is dirty. List the folders in the parent
 			 * folder to make it clean.
 			 */
-			/* the character _before_ curpt is a /, overwrite it temporary with \0 */
-			copy[curpt-foldername] = '\0';
+			/* the characters _before_ curpt are /, cut the path there
+			 * (but keep the one of the root folder) */
+			while ((len > 1) && (copy[len-1] == '/'))
+				len--;
+			copy[len] = '\0';
 			GP_LOG_D ("Folder %s is dirty. "
 				"Listing folders in there to make folder clean...", copy);
 			ret = gp_list_new (&list);
 			if (ret == GP_OK) {
 				ret = gp_filesystem_list_folders (fs, copy, list, context);
 				gp_list_free (list);
-				GP_LOG_D ("Done making folder %s clean...", copy);
-			} else {
+			}
+			if (ret < GP_OK) {
 				GP_LOG_D ("Making folder %s clean failed: %d", copy, ret);
+				if (err)
+					*err = ret;
+			} else {
+				GP_LOG_D ("Done making folder %s clean...", copy);
 			}
 			free (copy);
 		}
@@ -414,6 +430,19 @@ lookup_folder (
 	return NULL;
 }
 
+/* Like lookup_folder(), but returns a gphoto2 error code: GP_OK, the error of a
+ * failed parent folder listing, or GP_ERROR_DIRECTORY_NOT_FOUND. */
+static int
+find_folder (
+	CameraFilesystem *fs, const char *foldername,
+	CameraFilesystemFolder **folder, GPContext *context
+) {
+	int err = GP_ERROR_DIRECTORY_NOT_FOUND;
+
+	*folder = lookup_folder (fs, fs->rootfolder, foldername, &err, context);
+	return *folder ? GP_OK : err;
+}
+
 static int
 lookup_folder_file (
 	CameraFilesystem *fs,
@@ -425,8 +454,7 @@ lookup_folder_file (
 	CameraFilesystemFile*	f;
 
 	GP_LOG_D ("Lookup folder %s file %s", folder, filename);
-	xf = lookup_folder (fs, fs->rootfolder, folder, context);
-	if (!xf) return GP_ERROR_DIRECTORY_NOT_FOUND;
+	CR (find_folder (fs, folder, &xf, context));
 	/* Check if we need to load the filelist of the folder ... */
 	if (xf->files_dirty) {
 		CameraList	*list;
@@ -442,8 +470,10 @@ lookup_folder_file (
 			gp_list_free (list);
 			GP_LOG_D ("Done making folder %s clean...", folder);
 		}
-		if (ret != GP_OK)
+		if (ret != GP_OK) {
 			GP_LOG_D ("Making folder %s clean failed: %d", folder, ret);
+			return ret;
+		}
 	}
 
 	f = xf->files;
@@ -485,7 +515,7 @@ delete_all_folders (CameraFilesystem *fs, const char *foldername,
 	CC (context);
 	CA (foldername, context);
 
-	folder = lookup_folder (fs, fs->rootfolder, foldername, context);
+	folder = lookup_folder (fs, fs->rootfolder, foldername, NULL, context);
 	if (!folder) return GP_OK;
 	return recurse_delete_folder (fs, folder);
 }
@@ -552,12 +582,18 @@ append_to_folder (CameraFilesystemFolder *folder,
 	}
 	/* Not found ... create new folder */
 	if (s) {
+		CameraFilesystemFolder	*created;
 		char *x;
+		int ret;
+
 		C_MEM (x = calloc ((s-foldername)+1,1));
 		memcpy (x, foldername, (s-foldername));
 		x[s-foldername] = 0;
-		CR (append_folder_one (folder, x, newfolder));
+		ret = append_folder_one (folder, x, &created);
 		free (x);
+		CR (ret);
+		/* ... and the rest of the path in there */
+		return append_to_folder (created, s+1, newfolder);
 	} else {
 		CR (append_folder_one (folder, foldername, newfolder));
 	}
@@ -696,6 +732,7 @@ gp_filesystem_free (CameraFilesystem *fs)
  * Tells the fs that there is a file called filename in folder
  * called folder. Usually camera drivers will call this function after
  * capturing an image in order to tell the fs about the new file.
+ * If filename is NULL, only the folder gets appended.
  * A front-end should not use this function.
  *
  * \return a gphoto2 error code.
@@ -740,11 +777,14 @@ gp_filesystem_append (CameraFilesystem *fs, const char *folder,
 	CC (context);
 	CA (folder, context);
 
-	GP_LOG_D ("Append %s/%s to filesystem", folder, filename);
+	GP_LOG_D ("Append %s/%s to filesystem", folder, filename ? filename : "");
 	/* Check folder for existence, if not, create it. */
-	f = lookup_folder (fs, fs->rootfolder, folder, context);
+	f = lookup_folder (fs, fs->rootfolder, folder, NULL, context);
 	if (!f)
 		CR (append_folder (fs, folder, &f, context));
+	/* Just the folder was to be appended */
+	if (!filename)
+		return (GP_OK);
 	if (f->files_dirty) { /* Need to load folder from driver first ... capture case */
 		CameraList	*xlist;
 		int ret;
@@ -886,8 +926,7 @@ gp_filesystem_delete_all (CameraFilesystem *fs, const char *folder,
 
 	GP_LOG_D ("Deleting all from %s", folder);
 	/* Make sure this folder exists */
-	f = lookup_folder (fs, fs->rootfolder, folder, context);
-	if (!f) return (GP_ERROR_DIRECTORY_NOT_FOUND);
+	CR (find_folder (fs, folder, &f, context));
 
 	if (!fs->delete_all_func)
 		return gp_filesystem_delete_all_one_by_one (fs, folder, context);
@@ -952,23 +991,33 @@ gp_filesystem_list_files (CameraFilesystem *fs, const char *folder,
 	gp_list_reset (list);
 
 	/* Search the folder */
-	f = lookup_folder (fs, fs->rootfolder, folder, context);
-	if (!f) return (GP_ERROR_DIRECTORY_NOT_FOUND);
+	CR (find_folder (fs, folder, &f, context));
 
 	/* If the folder is dirty, delete the contents and query the camera */
 	if (f->files_dirty && fs->file_list_func) {
+		int ret;
+
 		GP_LOG_D ("Querying folder %s...", folder);
 		CR (delete_all_files (fs, f));
 
 		/* set it to non-dirty now, so we do not recurse via _append. */
 		f->files_dirty = 0;
-		CR (fs->file_list_func (fs, folder, list,
-					fs->data, context));
-
-		CR (count = gp_list_count (list));
-		for (y = 0; y < count; y++) {
-			CR (gp_list_get_name (list, y, &name));
-			CR (internal_append (fs, f, name, context));
+		ret = fs->file_list_func (fs, folder, list, fs->data, context);
+		if (ret >= GP_OK) {
+			ret = count = gp_list_count (list);
+			for (y = 0; ret >= GP_OK && y < count; y++) {
+				ret = gp_list_get_name (list, y, &name);
+				if (ret >= GP_OK)
+					ret = internal_append (fs, f, name, context);
+			}
+		}
+		if (ret < GP_OK) {
+			/* Do not cache a failed (e.g. camera disconnected) or
+			 * partial listing, so the next call queries again. */
+			delete_all_files (fs, f);
+			f->files_dirty = 1;
+			gp_list_reset (list);
+			return ret;
 		}
 		gp_list_reset (list);
 	}
@@ -1015,8 +1064,7 @@ gp_filesystem_list_folders (CameraFilesystem *fs, const char *folder,
 	gp_list_reset (list);
 
 	/* Search the folder */
-	f = lookup_folder (fs, fs->rootfolder, folder, context);
-	if (!f) return (GP_ERROR_DIRECTORY_NOT_FOUND);
+	CR (find_folder (fs, folder, &f, context));
 
 
 	/* If the folder is dirty, query the contents. */
@@ -1068,8 +1116,7 @@ gp_filesystem_count (CameraFilesystem *fs, const char *folder,
 	CC (context);
 	CA (folder, context);
 
-	f = lookup_folder (fs, fs->rootfolder, folder, context);
-	if (!f) return (GP_ERROR_DIRECTORY_NOT_FOUND);
+	CR (find_folder (fs, folder, &f, context));
 
 	x = 0;
 	file = f->files;
@@ -1177,8 +1224,7 @@ gp_filesystem_make_dir (CameraFilesystem *fs, const char *folder,
 		return (GP_ERROR_NOT_SUPPORTED);
 
 	/* Search the folder */
-	f = lookup_folder (fs, fs->rootfolder, folder, context);
-	if (!f) return (GP_ERROR_DIRECTORY_NOT_FOUND);
+	CR (find_folder (fs, folder, &f, context));
 
 	/* Create the directory */
 	CR (fs->make_dir_func (fs, folder, name, fs->data, context));
@@ -1215,8 +1261,7 @@ gp_filesystem_remove_dir (CameraFilesystem *fs, const char *folder,
 	 * Make sure there are neither files nor folders in the folder
 	 * that is to be removed.
 	 */
-	f = lookup_folder (fs, fs->rootfolder, folder, context);
-	if (!f) return (GP_ERROR_DIRECTORY_NOT_FOUND);
+	CR (find_folder (fs, folder, &f, context));
 	/* Check if we need to load the folder ... */
 	if (f->folders_dirty) {
 		CameraList	*list;
@@ -1293,8 +1338,7 @@ gp_filesystem_put_file (CameraFilesystem *fs,
 	}
 
 	/* Search the folder */
-	f = lookup_folder (fs, fs->rootfolder, folder, context);
-	if (!f) return (GP_ERROR_DIRECTORY_NOT_FOUND);
+	CR (find_folder (fs, folder, &f, context));
 
 	/* Upload the file */
 	CR (fs->put_file_func (fs, folder, filename, type, file, fs->data, context));
@@ -1336,18 +1380,11 @@ gp_filesystem_name (CameraFilesystem *fs, const char *folder, int filenumber,
 	CC (context);
 	CA (folder, context);
 
-	f = lookup_folder (fs, fs->rootfolder, folder, context);
-	if (!f) return (GP_ERROR_DIRECTORY_NOT_FOUND);
+	CR (find_folder (fs, folder, &f, context));
 
 	file = f->files;
-	count = 0;
-	while (file) {
-		if (filenumber == 0)
-			break;
-		filenumber--;
-		count++;
+	for (count = 0; file && (count != filenumber); count++)
 		file = file->next;
-	}
 
 	if (!file) {
 		gp_context_error (context, _("Folder '%s' only contains "
@@ -1384,8 +1421,7 @@ gp_filesystem_number (CameraFilesystem *fs, const char *folder,
 	CC (context);
 	CA (folder, context);
 
-	f = lookup_folder (fs, fs->rootfolder, folder, context);
-	if (!f) return (GP_ERROR_DIRECTORY_NOT_FOUND);
+	CR (find_folder (fs, folder, &f, context));
 
 	file = f->files;
 	num = 0;
@@ -1476,7 +1512,10 @@ recursive_folder_scan (
 		char *xfolder;
 		ret = recursive_folder_scan (f, lookforfile, &xfolder);
 		if (ret == GP_OK) {
-			*foldername = aprintf("%s/%s", folder->name, xfolder);
+			/* The root folder is named "/" already */
+			*foldername = aprintf("%s/%s",
+				strcmp (folder->name, "/") ? folder->name : "",
+				xfolder);
 			free (xfolder);
 			return GP_OK;
 		}

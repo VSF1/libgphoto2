@@ -4497,7 +4497,7 @@ _put_Milliseconds(CONFIG_PUT_ARGS)
 
 static int
 _get_FNumber(CONFIG_GET_ARGS) {
-	int i;
+	int i, isset = 0;
 
 	GP_LOG_D ("get_FNumber");
 	if (!(dpd->FormFlag & (PTP_DPFF_Enumeration|PTP_DPFF_Range)))
@@ -4514,8 +4514,16 @@ _get_FNumber(CONFIG_GET_ARGS) {
 
 			sprintf(buf,"f/%g",(dpd->FORM.Enum.SupportedValue[i].u16*1.0)/100.0);
 			gp_widget_add_choice (*widget,buf);
-			if (dpd->FORM.Enum.SupportedValue[i].u16 == dpd->CurrentValue.u16)
+			if (dpd->FORM.Enum.SupportedValue[i].u16 == dpd->CurrentValue.u16) {
 				gp_widget_set_value (*widget,buf);
+				isset = 1;
+			}
+		}
+		if (!isset) {	/* current value not in the enum (e.g. empty list), still report it */
+			char	buf[20];
+
+			sprintf(buf,"f/%g",(dpd->CurrentValue.u16*1.0)/100.0);
+			gp_widget_set_value (*widget,buf);
 		}
 		GP_LOG_D ("get_FNumber via enum");
 	} else { /* Range */
@@ -8658,6 +8666,12 @@ static struct deviceproptableu32 canon_eos_movieservoaf[] = {
 };
 GENERIC32TABLE(Canon_EOS_MovieServoAF,canon_eos_movieservoaf)
 
+static struct deviceproptableu32 canon_eos_silentshutter[] = {
+	{ N_("Off"),	0x0, 0 },
+	{ N_("On"),	0x1, 0 },
+};
+GENERIC32TABLE(Canon_EOS_SilentShutter,canon_eos_silentshutter)
+
 static struct deviceproptableu16 olympus_whitebalanceadjust[] = {
 	{"-7",	65529, 0},
 	{"-6",	65530, 0},
@@ -8879,17 +8893,15 @@ _get_UINT32_as_localtime(CONFIG_GET_ARGS) {
 	return (GP_OK);
 }
 
+/* The camera keeps its local (wall clock) time: encode the local time of 'utc' as if it were UTC */
 static int
-_put_UINT32_as_localtime(CONFIG_PUT_ARGS) {
-	time_t	camtime,newcamtime;
+_localtime_as_utc(time_t utc, time_t *out) {
 	struct	tm *ptm;
 #if HAVE_SETENV
 	char	*tz;
 #endif
 
-	camtime = 0;
-	CR (gp_widget_get_value (widget, &camtime));
-	ptm = localtime(&camtime);
+	ptm = localtime(&utc);
 
 #if HAVE_SETENV
 	tz = getenv("TZ");
@@ -8898,7 +8910,7 @@ _put_UINT32_as_localtime(CONFIG_PUT_ARGS) {
 	setenv("TZ", "", 1);
 	tzset();
 #endif
-	newcamtime = mktime(ptm);
+	*out = mktime(ptm);
 #if HAVE_SETENV
 	if (tz) {
 		setenv("TZ", tz, 1);
@@ -8907,6 +8919,16 @@ _put_UINT32_as_localtime(CONFIG_PUT_ARGS) {
 		unsetenv("TZ");
 	tzset();
 #endif
+	return (GP_OK);
+}
+
+static int
+_put_UINT32_as_localtime(CONFIG_PUT_ARGS) {
+	time_t	camtime,newcamtime;
+
+	camtime = 0;
+	CR (gp_widget_get_value (widget, &camtime));
+	CR (_localtime_as_utc (camtime, &newcamtime));
 
 	propval->u32 = newcamtime;
 	return (GP_OK);
@@ -8923,6 +8945,17 @@ static int
 _put_Canon_SyncTime(CONFIG_PUT_ARGS) {
 	/* Just set the time if the entry changes. */
 	propval->u32 = time(NULL);
+	return (GP_OK);
+}
+
+static int
+_put_Canon_SyncLocalTime(CONFIG_PUT_ARGS) {
+	time_t	camtime;
+
+	/* EOS CameraTime is the camera wall clock (read with _get_UINT32_as_localtime by
+	 * "datetime"), so it gets the PC local time, not time(NULL) which is UTC. */
+	CR (_localtime_as_utc (time(NULL), &camtime));
+	propval->u32 = camtime;
 	return (GP_OK);
 }
 
@@ -9721,6 +9754,40 @@ _put_STR_as_time(CONFIG_PUT_ARGS) {
 	propval->str = aprintf("%04d%02d%02dT%02d%02d%02d%s",
 			       pxtm->tm_year + 1900, pxtm->tm_mon + 1, pxtm->tm_mday, pxtm->tm_hour, pxtm->tm_min, pxtm->tm_sec,
 			       strchr(dpd->CurrentValue.str,'.') ? ".0" : "");
+	return (GP_OK);
+}
+
+/* Sony Date/Time Setting (0xD223) is write only: the camera reports an empty string, not its clock */
+static int
+_get_Sony_DateTimeSet(CONFIG_GET_ARGS) {
+	gp_widget_new (GP_WIDGET_DATE, _(menu->label), widget);
+	gp_widget_set_name (*widget, menu->name);
+	return (GP_OK);
+}
+
+/* The camera refuses a plain YYYYMMDDThhmmss, and one ending in Z, with a parameter error in its
+ * 0xC205 result event, but takes the time with tenths of a second (or with a UTC offset). It sets
+ * its clock to the digits sent, so send the local time, as the other "datetime" entries do. */
+static int
+_put_Sony_DateTimeSet(CONFIG_PUT_ARGS) {
+	time_t		camtime;
+#ifdef HAVE_GMTIME_R
+	struct tm	xtm;
+#endif
+	struct tm	*pxtm;
+
+	camtime = 0;
+	CR (gp_widget_get_value (widget,&camtime));
+#ifdef HAVE_GMTIME_R
+	memset(&xtm,0,sizeof(xtm));
+	pxtm = localtime_r (&camtime, &xtm);
+#else
+	pxtm = localtime (&camtime);
+#endif
+	if (!pxtm)
+		return (GP_ERROR_BAD_PARAMETERS);
+	C_MEM (propval->str = aprintf("%04d%02d%02dT%02d%02d%02d.0",
+			       pxtm->tm_year + 1900, pxtm->tm_mon + 1, pxtm->tm_mday, pxtm->tm_hour, pxtm->tm_min, pxtm->tm_sec));
 	return (GP_OK);
 }
 
@@ -12653,7 +12720,7 @@ static struct submenu camera_actions_menu[] = {
 	/* { N_("Viewfinder Mode"), "viewfinder", PTP_DPC_CANON_ViewFinderMode, PTP_VENDOR_CANON, PTP_DTC_UINT32, _get_Canon_ViewFinderMode, _put_Canon_ViewFinderMode}, */
 	/*{ N_("Synchronize camera date and time with PC"),"syncdatetime", PTP_DPC_CANON_UnixTime, PTP_VENDOR_CANON, PTP_DTC_UINT32, _get_Canon_SyncTime, _put_Canon_SyncTime },*/
 	{ N_("Synchronize camera date and time with PC (UTC)"),"syncdatetimeutc", PTP_DPC_CANON_EOS_UTCTime, PTP_VENDOR_CANON, PTP_DTC_UINT32, _get_Canon_SyncTime, _put_Canon_SyncTime },
-	{ N_("Synchronize camera date and time with PC"),"syncdatetime", PTP_DPC_CANON_EOS_CameraTime, PTP_VENDOR_CANON, PTP_DTC_UINT32, _get_Canon_SyncTime, _put_Canon_SyncTime },
+	{ N_("Synchronize camera date and time with PC"),"syncdatetime", PTP_DPC_CANON_EOS_CameraTime, PTP_VENDOR_CANON, PTP_DTC_UINT32, _get_Canon_SyncTime, _put_Canon_SyncLocalTime },
 
 	{ N_("Auto-Focus"),                     "autofocus",        PTP_DPC_SONY_ShutterHalfRelease, PTP_VENDOR_SONY, PTP_DTC_UINT16, _get_Sony_Autofocus,      _put_Sony_Autofocus },
 	{ N_("Manual-Focus"),                   "manualfocus",      PTP_DPC_SONY_ManualFocusAdjust,  PTP_VENDOR_SONY, PTP_DTC_INT16,  _get_Sony_ManualFocus,    _put_Sony_ManualFocus },
@@ -12806,6 +12873,7 @@ static struct submenu camera_settings_menu[] = {
 	{ N_("Camera Date and Time"),   "datetime",             PTP_DPC_CANON_EOS_CameraTime,       PTP_VENDOR_CANON,   PTP_DTC_UINT32, _get_UINT32_as_localtime,       _put_UINT32_as_localtime },
 	{ N_("Camera Date and Time"),   "datetime",             PTP_DPC_DateTime,                   0,                  PTP_DTC_STR,    _get_STR_as_time,               _put_STR_as_time },
 	{ N_("Camera Date and Time"),   "datetime",             PTP_DPC_SONY_QX_DateTime,           PTP_VENDOR_SONY,    PTP_DTC_STR,    _get_STR_as_time,               _put_STR_as_time },
+	{ N_("Camera Date and Time"),   "datetime",             PTP_DPC_SONY_DateTimeSet,           PTP_VENDOR_SONY,    PTP_DTC_STR,    _get_Sony_DateTimeSet,          _put_Sony_DateTimeSet },
 	{ N_("Beep Mode"),              "beep",                 PTP_DPC_CANON_BeepMode,             PTP_VENDOR_CANON,   PTP_DTC_UINT8,  _get_Canon_BeepMode,            _put_Canon_BeepMode },
 	{ N_("Image Comment"),          "imagecomment",         PTP_DPC_NIKON_ImageCommentString,   PTP_VENDOR_NIKON,   PTP_DTC_STR,    _get_STR,                       _put_STR },
 	{ N_("Image Comment"),          "imagecomment",         PTP_DPC_FUJI_Comment,               PTP_VENDOR_FUJI,    PTP_DTC_STR,    _get_STR,                       _put_STR },
@@ -13347,6 +13415,7 @@ static struct submenu capture_settings_menu[] = {
 	{ N_("Pro Capture SH2 Pre-Shutter Frames"),"procapturesh2preshutter", PTP_DPC_OLYMPUS_ProCaptureSH2PreShutterFrames, PTP_VENDOR_GP_OLYMPUS_OMD, PTP_DTC_UINT16, _get_INT,               _put_INT },
 	{ N_("Face Detection"),                 "facedetection",            PTP_DPC_NIKON_FaceDetection,            PTP_VENDOR_NIKON,   PTP_DTC_UINT8,  _get_Nikon_FaceDetection,           _put_Nikon_FaceDetection },
 	{ N_("Movie Servo AF"),                 "movieservoaf",             PTP_DPC_CANON_EOS_MovieServoAF,         PTP_VENDOR_CANON,   PTP_DTC_UINT32, _get_Canon_EOS_MovieServoAF,        _put_Canon_EOS_MovieServoAF },
+	{ N_("Silent Shutter"),                 "silentshutter",            PTP_DPC_CANON_EOS_SilentShutterSetting, PTP_VENDOR_CANON,   PTP_DTC_UINT32, _get_Canon_EOS_SilentShutter,       _put_Canon_EOS_SilentShutter },
 	{ N_("Image Stabilization"),            "imagestabilization",       PTP_DPC_SONY_ImageStabilization,        PTP_VENDOR_SONY,    PTP_DTC_UINT8,  _get_Sony_ImageStabilization,       _put_Sony_ImageStabilization },
 	{ N_("Shutter Type"),                   "shuttertype",              PTP_DPC_SONY_ShutterType,               PTP_VENDOR_SONY,    PTP_DTC_UINT8,  _get_Sony_ShutterType,              _put_Sony_ShutterType },
 	{ N_("Focal Distance Meters"),          "focaldistancemeters",      PTP_DPC_SONY_FocalDistanceInMeter,      PTP_VENDOR_SONY,    PTP_DTC_UINT32, _get_Sony_FocalDistanceMeters,      _put_None },
@@ -14032,6 +14101,16 @@ camera_get_single_config (Camera *camera, const char *confname, CameraWidget **w
 	return _get_config (camera, confname, widget, NULL, context);
 }
 
+/* by name first: some labels are shared (e.g. "Camera Date and Time" by datetime and
+ * datetimeutc), and a lookup by label alone finds the wrong widget, so the change is lost */
+static int
+_find_submenu_widget (CameraWidget *section, struct submenu *cursub, CameraWidget **widget)
+{
+	if (gp_widget_get_child_by_name (section, cursub->name, widget) == GP_OK)
+		return GP_OK;
+	return gp_widget_get_child_by_label (section, _(cursub->label), widget);
+}
+
 static int
 _has_better_matching_property(unsigned int menuno, unsigned int submenuno, PTPDevicePropDesc* dpd, CameraAbilities* ab,
 	const char* confname, CameraWidget* subwindow)
@@ -14071,7 +14150,7 @@ _has_better_matching_property(unsigned int menuno, unsigned int submenuno, PTPDe
 			struct submenu *cursub = menus[menuno].submenus+submenuno;
 
 			if (mode == MODE_SET) {
-				ret = gp_widget_get_child_by_label (section, _(cursub->label), &widget);
+				ret = _find_submenu_widget (section, cursub, &widget);
 				if (ret != GP_OK)
 					continue;
 
@@ -14103,9 +14182,10 @@ static int
 _set_config (Camera *camera, const char *confname, CameraWidget *window, GPContext *context)
 {
 	CameraWidget	*section, *widget = window, *subwindow;
+	CameraWidget	*failed_match_widget = NULL;
 	uint16_t	ret_ptp;
 	unsigned int	menuno, submenuno;
-	int		ret, failed_ret = GP_OK;
+	int		ret, failed_ret = GP_OK, failed_match_ret = GP_OK;
 	PTPParams	*params = &camera->pl->params;
 	PTPPropValue	propval;
 	unsigned int	i;
@@ -14166,7 +14246,7 @@ _set_config (Camera *camera, const char *confname, CameraWidget *window, GPConte
 
 			ret = GP_OK;
 			if (mode == MODE_SET) {
-				ret = gp_widget_get_child_by_label (section, _(cursub->label), &widget);
+				ret = _find_submenu_widget (section, cursub, &widget);
 				if (ret != GP_OK)
 					continue;
 
@@ -14225,6 +14305,12 @@ _set_config (Camera *camera, const char *confname, CameraWidget *window, GPConte
 					}
 					ptp_free_devicepropdesc(&dpd);
 					if (ret != GP_OK) {
+						/* remember the failure, unless it's been superseded by
+						 * another match setting the (previously) failed widget */
+						if ((failed_match_ret == GP_OK) || !gp_widget_changed (failed_match_widget)) {
+							failed_match_ret = ret;
+							failed_match_widget = widget;
+						}
 						continue; /* see if we have another match */
 					}
 				} else {
@@ -14297,6 +14383,15 @@ _set_config (Camera *camera, const char *confname, CameraWidget *window, GPConte
 			if ((ret != GP_OK) && (failed_ret == GP_OK))
 				failed_ret = ret;
 		}
+	}
+	/* report a failed standard property, unless another match set it after all
+	 * (clearing its flag, or returning already in single set mode), but only at
+	 * the end, so that it doesn't prevent setting the other properties */
+	if (failed_match_ret != GP_OK) {
+		if (mode == MODE_SINGLE_SET)
+			return failed_match_ret;
+		if (gp_widget_changed (failed_match_widget) && (failed_ret == GP_OK))
+			failed_ret = failed_match_ret;
 	}
 	if (!params->deviceinfo.DeviceProps_len)
 		return failed_ret;

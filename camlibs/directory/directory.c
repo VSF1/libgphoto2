@@ -109,6 +109,7 @@ static const struct {
 	{"srw",  GP_MIME_RAW},
 	{"nrw",  GP_MIME_RAW},
 	{"png",  GP_MIME_PNG},
+	{"webp", GP_MIME_WEBP},
 	{"wav",  GP_MIME_WAV},
 	{"3gp",  "video/3gpp"},
 	{"3g2",  "video/x-3gpp2"},
@@ -496,6 +497,7 @@ get_file_func (CameraFilesystem *fs, const char *folder, const char *filename,
 	struct stat stbuf;
 	int fd, id;
 	off_t curread, toread;
+	const char *mime_type;
 	unsigned char *buf;
 #ifdef HAVE_LIBEXIF
 	ExifData *data;
@@ -520,6 +522,10 @@ get_file_func (CameraFilesystem *fs, const char *folder, const char *filename,
 		fd = open (path,O_RDONLY);
 		if (fd == -1)
 			return GP_ERROR_IO_READ;
+		/* The same mime type as reported by get_info_func */
+		mime_type = get_mime_type (filename);
+		gp_file_set_mime_type (file,
+				       mime_type ? mime_type : GP_MIME_UNKNOWN);
 		break;
 #ifdef HAVE_LIBEXIF
 	case GP_FILE_TYPE_EXIF:
@@ -561,6 +567,12 @@ get_file_func (CameraFilesystem *fs, const char *folder, const char *filename,
 		if (toread>BLOCKSIZE) toread = BLOCKSIZE;
 		ret = read(fd,buf,toread);
 		if (ret == -1) {
+			result = GP_ERROR_IO_READ;
+			break;
+		}
+		if (ret == 0) {
+			/* the file got shorter meanwhile, don't loop forever */
+			GP_DEBUG ("Unexpected end of file after %ld bytes.", (long)curread);
 			result = GP_ERROR_IO_READ;
 			break;
 		}
@@ -726,6 +738,7 @@ storage_info_func (CameraFilesystem *fs,
 
 #if defined(HAVE_STATVFS)
 	struct	statvfs		stfs;
+	unsigned long		frsize;
 	char *xpath;
 	int ret;
 
@@ -754,13 +767,13 @@ storage_info_func (CameraFilesystem *fs,
 	sfs->type		= GP_STORAGEINFO_ST_REMOVABLE_RAM;
 	sfs->fstype		= GP_STORAGEINFO_FST_GENERICHIERARCHICAL;
 	sfs->access		= GP_STORAGEINFO_AC_READWRITE;
-	if (stfs.f_bsize >= 1024) {
-		sfs->capacitykbytes	= stfs.f_blocks*(stfs.f_bsize/1024);
-		sfs->freekbytes		= stfs.f_bavail*(stfs.f_bsize/1024);
-	} else {
-		sfs->capacitykbytes	= stfs.f_blocks/(1024/stfs.f_bsize);
-		sfs->freekbytes		= stfs.f_bavail/(1024/stfs.f_bsize);
-	}
+	/*
+	 * The block counts are in units of f_frsize, which differs from the
+	 * preferred I/O size in f_bsize on e.g. macOS (4 KiB vs 1 MiB).
+	 */
+	frsize = stfs.f_frsize ? stfs.f_frsize : stfs.f_bsize;
+	sfs->capacitykbytes	= (uint64_t)stfs.f_blocks * frsize / 1024;
+	sfs->freekbytes		= (uint64_t)stfs.f_bavail * frsize / 1024;
 	return GP_OK;
 #endif
 

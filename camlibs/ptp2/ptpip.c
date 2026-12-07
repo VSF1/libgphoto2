@@ -138,7 +138,7 @@ ptp_ptpip_sendreq (PTPParams* params, PTPContainer* req, int dataphase)
 	}
 	if (ret != len) {
 		GP_LOG_E ("ptp_ptpip_sendreq() len =%d but ret=%d", len, ret);
-		return PTP_RC_OK;
+		return PTP_RC_GeneralError;
 	}
 	return PTP_RC_OK;
 }
@@ -315,11 +315,14 @@ ptp_ptpip_getdata (PTPParams* params, PTPContainer* ptp, PTPDataHandler *handler
 		return ret;
 
 	if (dtoh32(hdr.type) == PTPIP_CMD_RESPONSE) { /* might happen if we have no data transfer due to error? */
-		GP_LOG_E ("Unexpected ptp response, ptp code %x", dtoh16a(&xdata[0]));
-		return dtoh16a(&xdata[0]);
+		ret = dtoh16a(&xdata[0]);
+		GP_LOG_E ("Unexpected ptp response, ptp code %x", ret);
+		free (xdata);
+		return ret;
 	}
 	if (dtoh32(hdr.type) != PTPIP_START_DATA_PACKET) {
 		GP_LOG_E ("got reply type %d\n", dtoh32(hdr.type));
+		free (xdata);
 		return PTP_RC_GeneralError;
 	}
 	toread = dtoh32a(&xdata[ptpip_data_payload]);
@@ -370,6 +373,8 @@ ptp_ptpip_getdata (PTPParams* params, PTPContainer* ptp, PTPDataHandler *handler
 		GP_LOG_E ("ret type %d", hdr.type);
 		break;
 	}
+	/* the packet we stopped at, if any */
+	free (xdata);
 	if (curread < toread)
 		return PTP_RC_GeneralError;
 	return PTP_RC_OK;
@@ -492,7 +497,7 @@ ptp_ptpip_init_command_ack (PTPParams* params)
 	PTPIPHeader	hdr;
 	unsigned char	*data = NULL;
 	uint16_t 	ret;
-	unsigned int	i;
+	unsigned int	i, len, namelen;
 	unsigned short	*name;
 
 	ret = ptp_ptpip_generic_read (params, params->cmdfd, &hdr, &data);
@@ -505,12 +510,25 @@ ptp_ptpip_init_command_ack (PTPParams* params)
 			return PTP_RC_AccessDenied;
 		return PTP_RC_GeneralError;
 	}
+	/* the size of the data read, see ptp_ptpip_generic_read() */
+	len = dtoh32(hdr.length) - sizeof(PTPIPHeader);
+	if (len < ptpip_cmdack_name) {
+		GP_LOG_E ("init command ack too short (%u bytes)", len);
+		free (data);
+		return PTP_RC_GeneralError;
+	}
 	params->eventpipeid = dtoh32a(&data[ptpip_cmdack_idx]);
 	memcpy (params->cameraguid, &data[ptpip_cmdack_guid], 16);
+	/* the UCS-2 name, which might lack its terminator */
 	name = (unsigned short*)&data[ptpip_cmdack_name];
-	for (i=0;name[i] && (i + ptpip_cmdack_name <= dtoh32(hdr.length));i++) /* EMPTY */;
+	namelen = (len - ptpip_cmdack_name) / sizeof(unsigned short);
+	for (i=0;(i < namelen) && name[i];i++) /* EMPTY */;
 	params->cameraname = calloc((i+1),sizeof(uint16_t));
-	for (i=0;name[i] && (i + ptpip_cmdack_name <= dtoh32(hdr.length));i++)
+	if (!params->cameraname) {
+		free (data);
+		return PTP_RC_GeneralError;
+	}
+	for (i=0;(i < namelen) && name[i];i++)
 		params->cameraname[i] = name[i];
 	free (data);
 	return PTP_RC_OK;
@@ -615,6 +633,8 @@ ptp_ptpip_event (PTPParams* params, PTPContainer* event, int wait)
 		 * If not PTPIP_EVENT, process it and wait for next PTPIP_EVENT
 		 */
 		GP_LOG_E ("unknown/unhandled event type %d", dtoh32(hdr.type));
+		free (data);
+		data = NULL;
 	}
 
 	event->Code		= dtoh16a(&data[ptpip_event_code]);
@@ -828,11 +848,17 @@ ptp_ptpip_connect (PTPParams* params, const char *address) {
 		return GP_ERROR_IO;
 	} while (1);
 	ret = ptp_ptpip_init_event_request (params);
-	if (ret != PTP_RC_OK)
+	if (ret != PTP_RC_OK) {
+		PTPSOCK_CLOSE (params->cmdfd);
+		PTPSOCK_CLOSE (params->evtfd);
 		return translate_ptp_result (ret);
+	}
 	ret = ptp_ptpip_init_event_ack (params);
-	if (ret != PTP_RC_OK)
+	if (ret != PTP_RC_OK) {
+		PTPSOCK_CLOSE (params->cmdfd);
+		PTPSOCK_CLOSE (params->evtfd);
 		return translate_ptp_result (ret);
+	}
 	GP_LOG_D ("ptpip connected!");
 	return GP_OK;
 }

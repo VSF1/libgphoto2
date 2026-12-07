@@ -1476,8 +1476,9 @@ c0 03 00 05 bc 02 1e 00
 		ptp_debug (params, "structsize expected 8, but is %d", structsize);
 		goto error;
 	}
-	if (count * structsize > blobsize) {
-		ptp_debug (params, "%d * %d = %d is larger than %d", count, structsize, count * structsize, blobsize);
+	/* the blob starts with the 4 bytes of count and structsize */
+	if (count * structsize > blobsize - 4) {
+		ptp_debug (params, "%d * %d = %d is larger than %d", count, structsize, count * structsize, blobsize - 4);
 		goto error;
 	}
 
@@ -1716,9 +1717,14 @@ ptp_panasonic_getdevicepropertydesc (PTPParams *params, uint32_t propcode, uint1
 
 	ptp_debug (params, "ptp_panasonic_getdevicepropertydesc 0x%08x", propcode);
 	while (off < size) {
+		uint32_t len;
+
 		if (off >= size-8) break;
-		ptp_debug (params, "propcode 0x%08x, size %d", dtoh32a(data+off), dtoh32a(data+off+4));
-		off += dtoh32a(data+off+4)+8;
+		len = dtoh32a(data+off+4);
+		ptp_debug (params, "propcode 0x%08x, size %d", dtoh32a(data+off), len);
+		/* stop at a length past the end, before off wraps around */
+		if (len > size - off - 8) break;
+		off += len+8;
 	}
 
 	headerLength = dtoh32a( (data) + 4 );
@@ -2247,7 +2253,7 @@ ptp_getfilesystemmanifest (PTPParams* params, uint32_t storage,
 	*numoifs = 0;
 	PTP_CNT_INIT(ptp, PTP_OC_GetFilesystemManifest, storage, objectformatcode, associationOH);
 	CHECK_PTP_RC (ptp_transaction(params, &ptp, PTP_DP_GETDATA, 0, &data, &size));
-	ret = ptp_unpack_ptp11_manifest (params, data, size, numoifs, oifs);
+	ret = ptp_unpack_ptp11_manifest (params, data, size, numoifs, oifs) ? PTP_RC_OK : PTP_ERROR_IO;
 	free(data);
 	return ret;
 }
@@ -2366,7 +2372,11 @@ ptp_getobjectinfo (PTPParams* params, uint32_t handle,
 
 	PTP_CNT_INIT(ptp, PTP_OC_GetObjectInfo, handle);
 	CHECK_PTP_RC(ptp_transaction(params, &ptp, PTP_DP_GETDATA, 0, &data, &size));
-	ptp_unpack_OI(params, data, objectinfo, size);
+	if (!ptp_unpack_OI(params, data, objectinfo, size)) {
+		ptp_debug (params, "ObjectInfo of 0x%08x is too short (%u bytes)", handle, size);
+		free(data);
+		return PTP_ERROR_IO;
+	}
 	objectinfo->Handle = handle;
 	free(data);
 	return PTP_RC_OK;
@@ -3346,9 +3356,23 @@ ptp_list_folder_eos (PTPParams *params, uint32_t storage, uint32_t handle, PTPOb
 	return PTP_RC_OK;
 }
 
+/* Mark a directory object as fully listed. Looked up again by handle, since
+ * listing may have grown or re-sorted params->objects. */
+static void
+ptp_list_folder_mark_loaded (PTPParams *params, uint32_t handle)
+{
+	PTPObject	*ob;
+
+	if (!handle)
+		return;
+	if (ptp_find_object_in_cache (params, handle, &ob) == PTP_RC_OK)
+		ob->flags |= PTPOBJECT_DIRECTORY_LOADED;
+}
+
 uint16_t
 ptp_list_folder (PTPParams *params, uint32_t storage, uint32_t handle, PTPObjectHandles *children) {
 	unsigned int		changed, last;
+	uint32_t		dirhandle;
 	uint16_t		ret;
 	uint32_t		xhandle = handle;
 	PTPObjectHandles	handles = {0};
@@ -3388,17 +3412,22 @@ ptp_list_folder (PTPParams *params, uint32_t storage, uint32_t handle, PTPObject
 			}
 			return PTP_RC_OK;
 		}
-		ob->flags |= PTPOBJECT_DIRECTORY_LOADED;
+		/* PTPOBJECT_DIRECTORY_LOADED is only set once the listing succeeded (see below),
+		 * so a failed query (e.g. camera disconnected) is retried on the next call
+		 * instead of returning a cached empty listing. */
 		/*log_objectinfo(params, handle, &ob->oi);*/
 	}
+	dirhandle = handle;
 
 	/* Canon EOS Fast directory strategy */
 	if ((params->deviceinfo.VendorExtensionID == PTP_VENDOR_CANON) &&
 	    storage != PTP_HANDLER_SPECIAL &&
 	    ptp_operation_issupported(params, PTP_OC_CANON_EOS_GetObjectInfoEx)) {
 		ret = ptp_list_folder_eos (params, storage, handle, children);
-		if (ret == PTP_RC_OK)
+		if (ret == PTP_RC_OK) {
+			ptp_list_folder_mark_loaded (params, dirhandle);
 			return ret;
+		}
 	}
 
 #if 0 /* apple devices report it, but the conrtent they have does not match the standard somehow. Needs further debugging */
@@ -3533,6 +3562,7 @@ fallback:
 	}
 	if (changed)
 		ptp_objects_sort (params);
+	ptp_list_folder_mark_loaded (params, dirhandle);
 	if (children)
 		*children = handles;
 	else
@@ -4389,7 +4419,8 @@ ptp_sony_get_vendorpropcodes (PTPParams* params, uint16_t **props, unsigned int 
 	/* Request new protocol version - cameras that dont support it will return their max supported version */
 	PTP_CNT_INIT(ptp, PTP_OC_SONY_SDIO_GetExtDeviceInfo, SONY_PROTOCOL_3_00, 1);
 	CHECK_PTP_RC(ptp_transaction(params, &ptp, PTP_DP_GETDATA, 0, &xdata, &xsize));
-	if (xsize == 0) {
+	if (xsize < 2) {
+		free (xdata);
 		params->sony_mode_ver = 2;
 		ptp_debug (params, "No special operations sent?");
 		return PTP_RC_OK;
@@ -5175,7 +5206,8 @@ ptp_nikon_getwifiprofilelist (PTPParams* params)
 		params->wifi_profiles[profn].valid = dtoh8o(data, pos);
 
 		n = dtoh32o(data, pos);
-		if (pos+n+4 >= size)
+		/* pos+n+4 >= size, without wrapping around for a huge n */
+		if (size - pos <= 4 || n >= size - pos - 4)
 			goto error;
 		tocopy = n;
 		if (tocopy >= sizeof(params->wifi_profiles[profn].profile_name))
@@ -5198,13 +5230,14 @@ ptp_nikon_getwifiprofilelist (PTPParams* params)
 		/* FIXME: check if it is really last usage date */
 		if (!ptp_unpack_string(params, data, &pos, size, &buffer))
 			goto error;
-		strncpy(params->wifi_profiles[profn].lastusage_date, buffer, sizeof(params->wifi_profiles[profn].lastusage_date));
+		strncpy(params->wifi_profiles[profn].lastusage_date, buffer, sizeof(params->wifi_profiles[profn].lastusage_date)-1);
+		params->wifi_profiles[profn].lastusage_date[sizeof(params->wifi_profiles[profn].lastusage_date)-1] = '\0';
 		free (buffer);
 		if (pos+5 >= size)
 			goto error;
 
 		n = dtoh32o(data, pos);
-		if (pos+n >= size)
+		if (n >= size - pos)
 			goto error;
 		tocopy = n;
 		if (tocopy >= sizeof(params->wifi_profiles[profn].essid))
@@ -5804,10 +5837,15 @@ ptp_chdk_get_live_data(PTPParams* params, unsigned flags, unsigned char **data, 
 {
 	PTPContainer ptp;
 
+	unsigned int size = 0;
+
 	PTP_CNT_INIT(ptp, PTP_OC_CHDK, PTP_CHDK_GetDisplayData, flags);
 	*data_size = 0;
-	CHECK_PTP_RC(ptp_transaction(params, &ptp, PTP_DP_GETDATA, 0, data, NULL));
+	CHECK_PTP_RC(ptp_transaction(params, &ptp, PTP_DP_GETDATA, 0, data, &size));
 	*data_size = ptp.Param1;
+	/* the size reported by the camera, but not beyond the data received */
+	if (*data_size > size)
+		*data_size = size;
 	return PTP_RC_OK;
 }
 
@@ -5833,16 +5871,24 @@ ptp_chdk_parse_live_data (PTPParams* params, unsigned char *data, unsigned int d
 	if (data_size < sizeof (*header))
 		return PTP_ERROR_IO;
 	ptp_unpack_chdk_lv_data_header (params, data, header);
-	if (data_size < (header->vp_desc_start + sizeof (*vpd)) || data_size < (header->bm_desc_start + sizeof (*bmd)))
+	/* The offsets and sizes are signed, and their sums might not fit 32 bits */
+	if ((header->vp_desc_start < 0) || (header->bm_desc_start < 0) ||
+	    (data_size < ((uint64_t)header->vp_desc_start + sizeof (*vpd))) ||
+	    (data_size < ((uint64_t)header->bm_desc_start + sizeof (*bmd))))
 		return PTP_ERROR_IO;
 	ptp_unpack_chdk_lv_framebuffer_desc (params, data+header->vp_desc_start, vpd);
 	ptp_unpack_chdk_lv_framebuffer_desc (params, data+header->bm_desc_start, bmd);
 
+	/* The visible part of the frame has to be within the buffer, and have
+	 * some rows (the frame decoding divides by their number) */
+	if ((vpd->data_start < 0) || (vpd->visible_width < 0) || (vpd->visible_height <= 0) ||
+	    (vpd->buffer_width < vpd->visible_width))
+		return PTP_ERROR_IO;
 	/* The buffer_width field corresponds to the number of Y values in a row,
 	 * so the actual number of bytes would be either one and a half times
 	 * or (for Digic 6 cameras) twice so large */
 	byte_w = (vpd->fb_type == LV_FB_YUV8) ? vpd->buffer_width * 1.5 : vpd->buffer_width * 2;
-	if (data_size < (vpd->data_start + (byte_w * vpd->visible_height)))
+	if (data_size < ((uint64_t)vpd->data_start + ((uint64_t)byte_w * vpd->visible_height)))
 		return PTP_ERROR_IO;
 	return PTP_RC_OK;
 }
@@ -5931,7 +5977,9 @@ ptp_fuji_getevents (PTPParams* params, uint16_t** events, uint16_t* count)
 		*count = dtoh16a(data);
 		ptp_debug(params, "event count: %d", *count);
 		*events = calloc(*count, sizeof(uint16_t));
-		if(size >= 2u + *count * 6)
+		if (!*events)
+			*count = 0;
+		else if(size >= 2u + *count * 6)
 		{
 			uint16_t	param;
 			uint32_t	value;
@@ -8535,6 +8583,8 @@ ptp_render_property_value(PTPParams* params, uint16_t dpc,
 		{PTP_DPC_LEICA_AFSubjectDetection, PTP_VENDOR_GP_LEICA, 2, N_("Person (Eyes/Face)")},
 		{PTP_DPC_LEICA_AFSubjectDetection, PTP_VENDOR_GP_LEICA, 3, N_("Animal (Body)")},
 		{PTP_DPC_LEICA_AFSubjectDetection, PTP_VENDOR_GP_LEICA, 4, N_("Animal (Eyes/Body)")},
+		{PTP_DPC_LEICA_AFSubjectDetection, PTP_VENDOR_GP_LEICA, 5, N_("Car")},	/* firmware 5.0.0 */
+		{PTP_DPC_LEICA_AFSubjectDetection, PTP_VENDOR_GP_LEICA, 6, N_("Car Part")},
 		{PTP_DPC_LEICA_SceneMode, PTP_VENDOR_GP_LEICA, 0, N_("Auto")},	/* d09c, value 12 = PASM */
 		{PTP_DPC_LEICA_SceneMode, PTP_VENDOR_GP_LEICA, 12, N_("PASM")},
 		{PTP_DPC_LEICA_SelfTimerDuration, PTP_VENDOR_GP_LEICA, 3, "2 s"},	/* d097, all four values flip verified */

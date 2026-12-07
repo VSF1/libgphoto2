@@ -616,6 +616,7 @@ static const char *mime_table[] = {
 	"pgm",  GP_MIME_PGM,
 	"pnm",  GP_MIME_PNM,
 	"png",  GP_MIME_PNG,
+	"webp", GP_MIME_WEBP,
 	"wav",  GP_MIME_WAV,
 	"avi",  GP_MIME_AVI,
 	"mp3",  GP_MIME_MP3,
@@ -961,7 +962,7 @@ gp_file_get_name_by_type (CameraFile *file, const char *basename, CameraFileType
 	}
 
 	for (i=0;mime_table[i];i+=2) {
-		if (!strcmp (mime_table[i+1],file->mime_type)) {
+		if (!strcasecmp (mime_table[i+1],file->mime_type)) {
 			suffix = mime_table[i];
 			break;
 		}
@@ -1147,6 +1148,7 @@ gp_file_adjust_name_for_mime_type (CameraFile *file)
 		GP_MIME_CR2,  "cr2",
 		GP_MIME_CR3,  "cr3",
 		GP_MIME_PNG,  "png",
+		GP_MIME_WEBP, "webp",
 		GP_MIME_PPM,  "ppm",
 		GP_MIME_PGM,  "pgm",
 		GP_MIME_PNM,  "pnm",
@@ -1166,7 +1168,7 @@ gp_file_adjust_name_for_mime_type (CameraFile *file)
 
 	GP_LOG_D ("Adjusting file name for mime type '%s'...", file->mime_type);
 	for (x = 0; table[x]; x += 2)
-		if (!strcmp (file->mime_type, table[x])) {
+		if (!strcasecmp (file->mime_type, table[x])) {
 
 			/* Search the current suffix and erase it */
 			suffix = strrchr (file->name, '.');
